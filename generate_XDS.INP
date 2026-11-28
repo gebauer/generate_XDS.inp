@@ -154,7 +154,12 @@
 #                       for APS 19-BM); placeholder beam centre 108.0 108.5 mm of S/N 458 (APS 19-BM 2020) -> middle of the detector
 # Revision 1.36 . KD 28/11/2026 MAXIMUM_NUMBER_OF_STRONG_PIXELS=3000000 (default 1500000): with SPOT_RANGE=DATA_RANGE, COLSPOT of long data sets
 #                       reached the default and raised its threshold (found with PDB 5FD7)
-REVISION="1.36 (28-Nov-2026)"
+# Revision 1.37 . KD 28/11/2026 HDF5: if /entry/instrument/detector/detector_distance is missing (e.g. Diamond), read DETECTOR_DISTANCE from
+#                       /entry/instrument/detector/distance (NXmx), honouring its units attribute (m or mm).
+#                       If /entry/instrument/detector/detector_number is missing, read the serial number from the NXmx field
+#                       /entry/instrument/detector/serial_number, else from /_dectris/detector_number in *_meta.h5.
+#                       Write det_z (NXmx detector translation) as a comment below DETECTOR_DISTANCE=; use it if no distance field exists.
+REVISION="1.37 (28-Nov-2026)"
 
 #
 # usage: e.g. generate_XDS.INP "/file/system/frms/mydata_1_???.img"
@@ -226,6 +231,7 @@ REVERSE_PHI="no"
 ORGX=XXX
 ORGY=XXX
 DETECTOR_DISTANCE=XXX
+COMMENT_DETZ=""
 OSCILLATION_RANGE=XXX
 X_RAY_WAVELENGTH=XXX
 QX=XXX
@@ -733,7 +739,16 @@ elif [ "$DET" == "eiger" ]; then
  DATA_RANGE="1 $nframes"
 # SPOT_RANGE="1 `echo "scale=0; if (${nframes}<2) 1; if (${nframes}>1) ${nframes}/2"|bc -l`"    reverted in rev 1.28
  SPOT_RANGE=$DATA_RANGE
- DET_SN=`h5dump -d "/entry/instrument/detector/detector_number" $FIRSTFRAME | awk '/\(0\): /{print $2}' | sed s/\"//g`
+ DET_SN=`h5dump -d "/entry/instrument/detector/detector_number" $FIRSTFRAME 2>/dev/null | awk '/\(0\): /{print $2}' | sed s/\"//g`
+ # rev 1.37: NXmx name of the field is serial_number (written by DLS nexgen since 2025 if the beamline provides it; may be NUL-padded)
+ if [ "$DET_SN" == "" ]; then
+   DET_SN=`h5dump -d "/entry/instrument/detector/serial_number" $FIRSTFRAME 2>/dev/null | awk '/\(0\): /{print $2}' | sed -e 's/\\\\000//g; s/"//g'`
+ fi
+ # rev 1.37: otherwise (e.g. DLS i03) look in /_dectris/detector_number of the *_meta.h5 file (NUL-padded string)
+ METAFILE="${FIRSTFRAME%_master.h5}_meta.h5"
+ if [ "$DET_SN" == "" ] && [ "$METAFILE" != "$FIRSTFRAME" ] && [ -s "$METAFILE" ]; then
+   DET_SN=`h5dump -d "/_dectris/detector_number" "$METAFILE" 2>/dev/null | awk '/\(0\): /{print $2}' | sed -e 's/\\\\000//g; s/"//g'`
+ fi
  echo detector serial number is $DET_SN
 
 # find out if HDF5 from Diamond (DLS=1) or Dectris (DLS=0)
@@ -893,7 +908,29 @@ elif [ "$DET" == "eiger" ]; then
   ORGY=`h5dump -d "/entry/instrument/detector/beam_center_y" $FIRSTFRAME | awk '/\(0\): [0-9]/{print $2}'`
 
   # find DETECTOR_DISTANCE :
-  DETECTOR_DISTANCE=`h5dump -d "/entry/instrument/detector/detector_distance" $FIRSTFRAME | awk '/\(0\): [0-9]/{print $2*1000}'`
+  DETECTOR_DISTANCE=`h5dump -d "/entry/instrument/detector/detector_distance" $FIRSTFRAME 2>/dev/null | awk '/\(0\): [0-9]/{print $2*1000}'`
+  # rev 1.37: DLS (and other NeXus writers) have no detector_distance, only /entry/instrument/detector/distance (NXmx); its unit is usually m
+  if [ "$DETECTOR_DISTANCE" == "" ]; then
+    DIST_UNITS=`h5dump -a "/entry/instrument/detector/distance/units" $FIRSTFRAME 2>/dev/null | awk -F'"' '/\(0\):/{print $2}'`
+    DIST_FACTOR=1000
+    [ "$DIST_UNITS" == "mm" ] && DIST_FACTOR=1
+    DETECTOR_DISTANCE=`h5dump -d "/entry/instrument/detector/distance" $FIRSTFRAME 2>/dev/null | awk '/\(0\): [0-9]/{print $2*'$DIST_FACTOR'}'`
+    [ "$DETECTOR_DISTANCE" != "" ] && echo "DETECTOR_DISTANCE= $DETECTOR_DISTANCE taken from /entry/instrument/detector/distance (units: ${DIST_UNITS:-m})"
+  fi
+  # rev 1.37: NXmx detector translation det_z (DLS); written to XDS.INP as a comment, and used if no distance field was found
+  DETZ_PATH=/entry/instrument/detector/transformations/det_z
+  DETZ=`h5dump -d "$DETZ_PATH" $FIRSTFRAME 2>/dev/null | awk '/\(0\): [\-0-9]/{print $2;exit}' | sed -e "s/,//"`
+  if [ "$DETZ" != "" ]; then
+    DETZ_UNITS=`h5dump -a "$DETZ_PATH/units" $FIRSTFRAME 2>/dev/null | awk -F'"' '/\(0\):/{print $2}'`
+    [ "$DETZ_UNITS" == "m" ] && DETZ=`echo $DETZ | awk '{print $1*1000}'`
+    echo "det_z= $DETZ mm (from $DETZ_PATH, units: ${DETZ_UNITS:-mm})"
+    COMMENT_DETZ="
+! det_z= $DETZ mm from $DETZ_PATH (detector translation along its axis; should agree with DETECTOR_DISTANCE)"
+    if [ "$DETECTOR_DISTANCE" == "" ]; then
+      DETECTOR_DISTANCE=$DETZ
+      echo "DETECTOR_DISTANCE= $DETECTOR_DISTANCE taken from det_z"
+    fi
+  fi
 
   SEPMIN=4
   CLUSTER_RADIUS=2
@@ -1345,7 +1382,7 @@ cat > XDS.INP << eof
 JOB= XYCORR INIT COLSPOT IDXREF DEFPIX INTEGRATE CORRECT
 ORGX= $ORGX ORGY= $ORGY  ! values from frame header; only read by XYCORR, IDXREF
 $COMMENT_ORGXY
-DETECTOR_DISTANCE= $DETECTOR_DISTANCE  !read by XYCORR, IDXREF. Negative if detector normal points to crystal.
+DETECTOR_DISTANCE= $DETECTOR_DISTANCE  !read by XYCORR, IDXREF. Negative if detector normal points to crystal.$COMMENT_DETZ
 OSCILLATION_RANGE= $OSCILLATION_RANGE
 STARTING_ANGLE= $STARTING_ANGLE
 X-RAY_WAVELENGTH= $X_RAY_WAVELENGTH
