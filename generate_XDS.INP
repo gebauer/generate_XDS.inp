@@ -143,7 +143,18 @@
 # Revision 1.30 . Thomas Hauß 16/11/2026 fix some differences in awk grep sed between Linux and macOS
 # Revision 1.31 . KD 23/11/2026 gzip-compressed CBF frames (.cbf.gz): LIB= line for EMBL-Hamburg's xds-zcbf plugin
 #                       (default /usr/local/lib64/xds-zcbf.so, or $ZCBF_PATH). A variable LIB in the environment no longer ends up in XDS.INP.
-REVISION="1.31 (23-Nov-2026)"
+# Revision 1.32 . KD 24/11/2026 recognize MAR345 headers written by scan345 (no "mar345" in them); OSCILLATION_RANGE=XXX if PHI START = END
+# Revision 1.33 . KD 25/11/2026 Diamond I24 (PILATUS3 6M, S/N 60-0119): ROTATION_AXIS=-1 0 0 if the header says "Oscillation_axis X.CW +FAST" (found with PDB 7QT8)
+# Revision 1.34 . KD 26/11/2026 ROTATION_AXIS: CHESS ID7B2 E-32-0123 and SPring-8 BL41XU D022170 (wrong NeXus header) 1 0 0; ESRF ID23-2 24-0118 1 0 0 before 2021; ADSC 457, 448 reversed;
+#                       PETRA P13/P14 E-32-0107 date check fixed (never matched); NOTEs for all date-dependent ROTATION_AXIS rules
+#                       ADSC: BEAM_CENTER_X/Y no longer also matches DENZO_BEAM_CENTER_X/Y (ORGX, ORGY were unconverted mm values)
+#                       ADSC S/N 905: convention 3 for data before 2012; MarCCD: header beam centre 0 0 -> middle of the detector
+#                       ADSC S/N 917 (ESRF ID23-1): convention 1; PILATUS3 6M S/N 60-0124 (SSRF BL19U1): ROTATION_AXIS=-1 0 0
+# Revision 1.35 . KD 26/11/2026 ADSC S/N 458 with 3072x3072 pixels before 2018 (APS 19-ID): ROTATION_AXIS=-1 0 0 again (removed for all 458 in 0.83,
+#                       for APS 19-BM); placeholder beam centre 108.0 108.5 mm of S/N 458 (APS 19-BM 2020) -> middle of the detector
+# Revision 1.36 . KD 28/11/2026 MAXIMUM_NUMBER_OF_STRONG_PIXELS=3000000 (default 1500000): with SPOT_RANGE=DATA_RANGE, COLSPOT of long data sets
+#                       reached the default and raised its threshold (found with PDB 5FD7)
+REVISION="1.36 (28-Nov-2026)"
 
 #
 # usage: e.g. generate_XDS.INP "/file/system/frms/mydata_1_???.img"
@@ -312,6 +323,8 @@ if [ "$is_h5" == 0 ]; then
  grep -q mar345 tmp2		 && DET=MAR345
  # rev. 1.02: in one case, mar555 data could be processed pretending it is mar345, so:
  grep -q mar555 tmp2		 && DET=MAR345
+# rev. 1.32: headers written by scan345 ("mar research", "PROGRAM scan345") do not contain the string mar345:
+grep -q scan345 tmp2		 && DET=MAR345
  grep -q BRUKER tmp2 && grep -q CBF tmp2  && DET=Bruker-cbf
  grep -q CMOS1 tmp2 && DET=adsc-CMOS1
  grep -q MARCONTROL tmp2 && DET=OLDMAR
@@ -425,6 +438,12 @@ elif [ "$DET" == "mccd" ]; then
   else
      echo MARCCD detector: header ORGX, ORGY seem to be in pixel units
   fi
+  # rev. 1.34: some headers have no beam centre (0 0, e.g. PDB 1ZLF, ESRF ID14-1 2000): use the middle of the detector
+  if [ "$(echo "$ORGX == 0 && $ORGY == 0" | bc -l)" == 1 ]; then
+     ORGX=`echo "scale=1; $NX/2" | bc -l`
+     ORGY=`echo "scale=1; $NY/2" | bc -l`
+     echo "NOTE (rev. 1.34): the MarCCD header has no beam centre (0 0) - the middle of the detector is used: ORGX=$ORGX ORGY=$ORGY. Check it (beamstop shadow, ice rings) if indexing fails."
+  fi
 
 elif [ "$DET" == "adsc" ]; then
 
@@ -440,8 +459,9 @@ elif [ "$DET" == "adsc" ]; then
       NY=`grep SIZE2 tmp2 | tail -1 | sed s/SIZE2=//`
       QX=`grep PIXEL_SIZE tmp2 | sed s/PIXEL_SIZE=//`
       QY=$QX
-      BEAM_CENTER_X=`grep BEAM_CENTER_X tmp2 | sed s/BEAM_CENTER_X=//`
-      BEAM_CENTER_Y=`grep BEAM_CENTER_Y tmp2 | sed s/BEAM_CENTER_Y=//`
+      # rev. 1.34: '^' - some headers also have DENZO_BEAM_CENTER_X/Y (PDB 1O22, ALS 5.0.2), which gave two values
+      BEAM_CENTER_X=`grep '^BEAM_CENTER_X=' tmp2 | head -1 | sed s/BEAM_CENTER_X=//`
+      BEAM_CENTER_Y=`grep '^BEAM_CENTER_Y=' tmp2 | head -1 | sed s/BEAM_CENTER_Y=//`
 
       COMMENT_ORGXY="
 ! Following are possible beam center interpretations for ADSC detectors"
@@ -487,14 +507,25 @@ elif [ "$DET" == "adsc" ]; then
 916
 905
 928
+917
 "
+      # rev. 1.34: 917 (ESRF ID23-1, PDB 5OOH: convention 1 = 1548.5 1551.3 is the centre of the ice ring; 94% indexed)
       ORG4_SNs="
 915
 "
-      if echo "${DET_SN}${ORG1_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
+      # rev. 1.34: S/N 905 (ALS 8.2.1 / 8.2.2): data of 2012-2022 (PDB 4HSP, 4NTL, 6DKM, 6MOK, 8VKB) fit convention 1,
+      # data of 2003 (PDB 1VQU) convention 3; the change happened in between (taken here as 2012)
+      adsc_year=$(grep -m1 '^DATE=' tmp2 | grep -o '[12][09][0-9][0-9]' | tail -1)
+      if [ "$DET_SN" == "905" ] && [ -n "$adsc_year" ] && [ "$adsc_year" -lt 2012 ]; then
+       ORGX=$ORGX3
+       ORGY=$ORGY3
+       echo "NOTE (rev. 1.34): ADSC S/N 905, data of $adsc_year (before 2012): ORGX=$ORGX3 ORGY=$ORGY3 (convention 3, as at ALS 8.2.2 then); data from 2012 on: convention 1. If indexing fails, try the other one."
+       echo the following was chosen based on detector serial number and date:
+      elif echo "${DET_SN}${ORG1_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
        ORGX=$ORGX1
        ORGY=$ORGY1
        echo the following was chosen based on detector serial number:
+       [ "$DET_SN" == "905" ] && echo "NOTE (rev. 1.34): ADSC S/N 905, data of ${adsc_year:-unknown year}: convention 1 (from 2012 on); data before 2012: convention 3 (ORGX=$ORGX3 ORGY=$ORGY3). If indexing fails, try the other one."
       elif echo "${DET_SN}${ORG4_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
        ORGX=$ORGX4
        ORGY=$ORGY4
@@ -509,14 +540,36 @@ elif [ "$DET" == "adsc" ]; then
       # Known detectors for reversed-phi in SPring-8: 915: BL38B1 Q315; APS 19-ID: 458; BM30A: 924
       # 928 is at Australian Beamline MX2
       # revision 0.83 of this script removes 458 from the list!
+      # revision 1.34: 457 (Australian Synchrotron MX1, PDB 6NVB) and 448 (CHESS A1, PDB 5W23)
       REVERSEPHI_SNs="
 915
 924
 928
+457
+448
 "
       if echo "${DET_SN}${REVERSEPHI_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
         REVERSE_PHI="yes"
         echo inverted ROTATION_AXIS since detector serial number is ${DET_SN}
+      fi
+      # revision 1.35: SBC (APS 19-ID, 19-BM) writes S/N 458 into the headers of several detectors (2048, 3072, 4096 pixels).
+      # 3072x3072 at APS 19-ID 2014-2015 (PDB 4WA7, 4QQD, 7UNO) needs -1 0 0. APS 19-BM needs 1 0 0: 4096x4096 (PDB 3U09 2010,
+      # 6O6D 2019), 2048x2048 (2018, wiki "Beamline notes"), 3072x3072 of 2020 (PDB 6W4B, 7LGP, 7SGW; 458 moved to 19-BM
+      # in 2018). Those 2020 headers have the placeholder BEAM_CENTER_X=108.0 BEAM_CENTER_Y=108.5; the beam is within
+      # ~30 px of the middle of the detector (end of the beamstop holder shadow). See revisions 0.60 and 0.83.
+      if [ "${DET_SN}" == "458" ]; then
+        nx458=$(echo $NX | tr -dc 0-9)
+        if [ "$nx458" == "3072" ] && [ -n "$adsc_year" ] && [ "$adsc_year" -lt 2018 ]; then
+          REVERSE_PHI="yes"
+          echo "NOTE (rev. 1.35): ADSC S/N 458, 3072x3072 pixels, data of $adsc_year (APS 19-ID until 2017): inverted ROTATION_AXIS. If indexing fails, try the other sign."
+        else
+          echo "NOTE (rev. 1.35): ADSC S/N 458, ${nx458}x${nx458} pixels, data of ${adsc_year:-unknown year} (APS 19-BM; 3072x3072 before 2018: APS 19-ID, inverted): ROTATION_AXIS not inverted. If indexing fails, try the other sign."
+        fi
+        if [ "$(echo $BEAM_CENTER_X | tr -d ' ')" == "108.0" ] && [ "$(echo $BEAM_CENTER_Y | tr -d ' ')" == "108.5" ]; then
+          ORGX=`echo "scale=1; $NX/2" | bc -l`
+          ORGY=`echo "scale=1; $NY/2" | bc -l`
+          echo "NOTE (rev. 1.35): ADSC S/N 458: the header beam centre (108.0 108.5 mm) is a placeholder - the middle of the detector is used: ORGX=$ORGX ORGY=$ORGY. The beam is at the end of the beamstop holder shadow; check it if indexing fails."
+        fi
       fi
 
       # find DETECTOR_DISTANCE and OSCILLATION_RANGE:
@@ -532,8 +585,8 @@ elif [ "$DET" == "adsc-CMOS1" ]; then
   QX=`grep PIXEL_SIZE tmp2 | sed s/PIXEL_SIZE=//`
   NY=`grep SIZE2 tmp2 | tail -1 | sed s/SIZE2=//`
   QY=$QX
-  ORGX=`grep BEAM_CENTER_X tmp2 | sed s/BEAM_CENTER_X=//`
-  ORGY=`grep BEAM_CENTER_Y tmp2 | sed s/BEAM_CENTER_Y=//`
+  ORGX=`grep '^BEAM_CENTER_X=' tmp2 | head -1 | sed s/BEAM_CENTER_X=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_X)
+  ORGY=`grep '^BEAM_CENTER_Y=' tmp2 | head -1 | sed s/BEAM_CENTER_Y=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_Y)
   REVERSE_PHI="yes"
 # DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed s/DISTANCE=/-/` found to be wrong with SBGrid-383 28.2.26 ->rev 1.23
   DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed s/DISTANCE=//`
@@ -549,8 +602,8 @@ elif [ "$DET" == "experimental-ED" ]; then
   QX=`grep PIXEL_SIZE tmp2 | sed s/PIXEL_SIZE=//`
   NY=`grep SIZE2 tmp2 | tail -1 | sed s/SIZE2=//`
   QY=$QX
-  BEAM_CENTER_X=`grep BEAM_CENTER_X tmp2 | sed s/BEAM_CENTER_X=//`
-  BEAM_CENTER_Y=`grep BEAM_CENTER_Y tmp2 | sed s/BEAM_CENTER_Y=//`
+  BEAM_CENTER_X=`grep '^BEAM_CENTER_X=' tmp2 | head -1 | sed s/BEAM_CENTER_X=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_X)
+  BEAM_CENTER_Y=`grep '^BEAM_CENTER_Y=' tmp2 | head -1 | sed s/BEAM_CENTER_Y=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_Y)
   QXY=`echo "scale=1; $QX*($BEAM_CENTER_X+$BEAM_CENTER_Y)" | bc -l`
       if [ "$QXY" "<" "$BEAM_CENTER_X" ] ; then
        ORGX=`echo "scale=2; $BEAM_CENTER_Y/$QX" | bc -l`
@@ -626,7 +679,8 @@ PILATUS 12M, S/N 120-0100
         REVERSE_PHI="yes"
         echo inverted ROTATION_AXIS since detector serial number is ${DET_SN}
       fi
-      if [ "$DET_SN" == "PILATUS XXX, S/N XX-XXX" ] ; then
+      # rev. 1.34: the real detector of SSRF BL19U1 is PILATUS3 6M, S/N 60-0124 (PDB 8XTE, 2023: 88% instead of 17% indexed)
+      if [ "$DET_SN" == "PILATUS XXX, S/N XX-XXX" -o "$DET_SN" == "PILATUS3 6M, S/N 60-0124" ] ; then
         REVERSE_PHI="yes"
         echo inverted rotation axis at SSRF BL19U1
       fi
@@ -636,6 +690,10 @@ PILATUS 12M, S/N 120-0100
         if grep -q "Oscillation_axis X.CW +SLOW" tmp2 ; then
           ROTATION_AXIS="0 -1 0"
           echo ROTATION_AXIS="0 -1 0" at Diamond I24
+        elif grep -q "Oscillation_axis X.CW +FAST" tmp2 ; then
+          # rev. 1.33: horizontal axis at I24 (e.g. 2020 data of PDB 7QT8, "Mini kappa not in use")
+          ROTATION_AXIS="-1 0 0"
+          echo ROTATION_AXIS="-1 0 0" at Diamond I24
         fi
       fi
 # PETRA P14: raw data from Eiger are stored as CBF files so this is treated as Pilatus
@@ -646,18 +704,28 @@ PILATUS 12M, S/N 120-0100
       fi
 # similarly, Eiger 16M at PETRA P14 until May 22, 2021
       if [ "$DET_SN" == "Dectris Eiger 16M, E-32-0107" ] ; then
-        egrep -q '^# 2020-|^# 2021-0[1-5]|^# 2021-06-[01]|^# 2021-06-2[01]' tmp2 || isatP13=1
+        # rev. 1.34: tmp2 has no '#' at the start of the lines (sed above), so '^# 2020-' never matched and P14 data
+        # of 2020/2021 got P13's axis; now the date is matched with or without '#'
+        egrep -q '^ *#? *(2020-|2021-0[1-5]|2021-06-[01]|2021-06-2[01])' tmp2 || isatP13=1
         if [ "$isatP13" == 1 ] ; then
-          echo using the default ROTATION_AXIS=1 0 0 at PETRA P13
+          echo "NOTE (rev. 1.34): S/N E-32-0107: ROTATION_AXIS=1 0 0 (PETRA P13, data after 21 June 2021); 0 -1 0 for PETRA P14 data of 2020 to 21 June 2021. If indexing fails, try 0 -1 0."
         else
           ROTATION_AXIS="0 -1 0"
-          echo ROTATION_AXIS="0 -1 0" at PETRA P14
+          echo "NOTE (rev. 1.34): S/N E-32-0107: ROTATION_AXIS=0 -1 0 (PETRA P14, data of 2020 to 21 June 2021); 1 0 0 for PETRA P13 data after that. If indexing fails, try 1 0 0."
         fi
       fi
 # ESRF ID23-2:
+# rev. 1.34: data of 2016 (PDB 5MLN, 5ONZ) need 1 0 0, data of 2022 (PDB 8PQC) 0 -1 0; the change happened in between
+# (taken here as 2021 and later; the date is the one in the CBF header)
       if [ "$DET_SN" == "PILATUS3 2M, S/N 24-0118, ESRF ID23" ] ; then
-        ROTATION_AXIS="0 -1 0"
-        echo ROTATION_AXIS="0 -1 0" at ESRF ID23-2
+        year=$(egrep -m1 -o '^ *20[0-9][0-9][-/]' tmp2 | tr -dc '0-9')     # tmp2 lacks the '#'; "2016/Jul/24" or "2022-04-21T"
+        if [ -n "$year" ] && [ "$year" -lt 2021 ] ; then
+          ROTATION_AXIS="1 0 0"
+          echo "NOTE (rev. 1.34): ROTATION_AXIS=1 0 0 at ESRF ID23-2 for data collected before 2021 (header year $year); 0 -1 0 from 2021 on. If indexing fails, try 0 -1 0."
+        else
+          ROTATION_AXIS="0 -1 0"
+          echo "NOTE (rev. 1.34): ROTATION_AXIS=0 -1 0 at ESRF ID23-2 for data collected from 2021 on (header year ${year:-unknown}); 1 0 0 before (the change happened between 2016 and 2022). If indexing fails, try 1 0 0."
+        fi
       fi
 
 elif [ "$DET" == "eiger" ]; then
@@ -705,7 +773,7 @@ elif [ "$DET" == "eiger" ]; then
   # EIGER2 16M CHESS ID7B2 has S/N E-32-0123 (A. Finke 2020-11-07) v0.99
     if [ "$DET_SN" == "E-32-0123" ]; then
       ROTATION_AXIS="-1 0 0"
-      echo CHESS ID7B2 with inverted rotation axis
+      echo "CHESS ID7B2: ROTATION_AXIS=-1 0 0 (replaced if a NeXus header is found, rev. 1.34)"
     fi
   # SSRF BL17U1 and SSRF BL10U2 (Feng YU 2021-07-18)
   # Eiger X 16M (S/N E-32-0111) was installed at SSRF BL17U1 from Oct 2017 to Feb 2021. After Feb 2021, it was moved back to SSRF BL10U2.
@@ -732,6 +800,7 @@ elif [ "$DET" == "eiger" ]; then
         # SSRF BL17U1
         ROTATION_AXIS="-1 0 0"
         echo "SSRF BL17U1 (Eiger X 16M) with inverted rotation axis"
+        echo "NOTE (rev. 1.34): S/N E-32-0111: ROTATION_AXIS depends on the collection date ($collection_time): -1 0 0 at SSRF BL17U1 until Feb 2021, the header's /SSRF/RotationAxis (or 0 -1 0) at BL10U2 after that."
       else
         # SSRF BL10U2
         is_ROTATION_AXIS_set=1
@@ -742,6 +811,7 @@ elif [ "$DET" == "eiger" ]; then
         else
           ROTATION_AXIS="0 -1 0"
           echo "SSRF BL10U2 (Eiger X 16M) with vertical rotation axis"
+          echo "NOTE (rev. 1.34): S/N E-32-0111: ROTATION_AXIS depends on the collection date ($collection_time): -1 0 0 at SSRF BL17U1 until Feb 2021, the header's /SSRF/RotationAxis (or 0 -1 0) at BL10U2 after that."
         fi
       fi
     fi
@@ -775,6 +845,13 @@ elif [ "$DET" == "eiger" ]; then
     DIRECTION_OF_DETECTOR_X_AXIS=$(h5dump -d "/entry/instrument/detector/module/fast_pixel_direction" $FIRSTFRAME 2>/dev/null | grep "(0):" | tail -1 | sed -e "s/^.*://; s/,//g")
     DIRECTION_OF_DETECTOR_Y_AXIS=$(h5dump -d "/entry/instrument/detector/module/slow_pixel_direction" $FIRSTFRAME 2>/dev/null | grep "(0):" | tail -1 | sed -e "s/^.*://; s/,//g")
     ROTATION_AXIS=$(h5dump -a "/entry/sample/transformations/omega/vector" $FIRSTFRAME 2>/dev/null | grep "(0):" | sed -e "s/^.*://; s/,//g")
+  # rev. 1.34: detectors whose NeXus header has the wrong sign of the rotation axis (found by indexing with all four axes)
+  #  - CHESS ID7B2 Eiger2 16M S/N E-32-0123 (PDB 8SLU, 9EEZ, 9Q41; 2020-2025): header -1 0 0, data need 1 0 0
+  #  - SPring-8 BL41XU Eiger X 16M S/N D022170 (PDB 8ZUS, 2024): header -1 0 0, data need 1 0 0
+    if [ "$DET_SN" == "E-32-0123" -o "$DET_SN" == "D022170" ]; then
+      echo "NOTE (rev. 1.34): the NeXus header of detector S/N $DET_SN gives ROTATION_AXIS=$ROTATION_AXIS, which is wrong for this beamline - ROTATION_AXIS=1 0 0 used instead"
+      ROTATION_AXIS="1 0 0"
+    fi
   else
     echo no NeXus header found.
   fi
@@ -952,6 +1029,11 @@ elif [ "$DET" == "MAR345" ]; then
  DETECTOR_DISTANCE=`grep 'DISTANCE' tmp2 | awk '{print $2}'`
  X_RAY_WAVELENGTH=`grep 'WAVELENGTH' tmp2 | awk '{print $2}'`
  OSCILLATION_RANGE=`grep 'PHI' tmp2 | awk '{print $5-$3}'`
+ # rev. 1.32: some scan345 headers have PHI START 0.000 END 0.000; keep XXX then
+ if [ -z "$OSCILLATION_RANGE" ] || [ "$(echo "$OSCILLATION_RANGE == 0" | bc)" -eq 1 ]; then
+   echo "PHI START and END are equal in the header: fill in OSCILLATION_RANGE manually!"
+   OSCILLATION_RANGE=XXX
+ fi
  TRUSTED_REGION="0 0.99"
 
 elif [ "$DET" == "OLDMAR" ]; then
@@ -1294,6 +1376,7 @@ TRUSTED_REGION=$TRUSTED_REGION
 VALUE_RANGE_FOR_TRUSTED_DETECTOR_PIXELS=6000. 30000. ! often 7000 or 8000 is ok
 !STRONG_PIXEL=4  ! COLSPOT: only use strong reflections (default is 3). For XDS versions before mid-2024.
 MINIMUM_NUMBER_OF_PIXELS_IN_A_SPOT=$MNOPIAS ! default of 6 is sometimes too high
+MAXIMUM_NUMBER_OF_STRONG_PIXELS=3000000 ! COLSPOT: default 1500000 is reached by long data sets (SPOT_RANGE=DATA_RANGE)
 ! close spots/long cell axis: reduce SEPMIN and CLUSTER_RADIUS from their defaults of 7 and 3.5
 SEPMIN=$SEPMIN  CLUSTER_RADIUS=$CLUSTER_RADIUS ! 4 and 2 for Pixel Array Detectors
 ! since XDS 01-MAR-2015, POSITION supersedes DISTANCE.
