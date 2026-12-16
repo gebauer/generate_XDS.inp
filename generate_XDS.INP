@@ -159,7 +159,9 @@
 #                       If /entry/instrument/detector/detector_number is missing, read the serial number from the NXmx field
 #                       /entry/instrument/detector/serial_number, else from /_dectris/detector_number in *_meta.h5.
 #                       Write det_z (NXmx detector translation) as a comment below DETECTOR_DISTANCE=; use it if no distance field exists.
-REVISION="1.37 (28-Nov-2026)"
+# Revision 1.38 . KD 16/12/2026 MarCCD detectors narrower than 170 mm (MAR165, MAR133) are circular: TRUSTED_REGION=0 0.99 (as for MAR345).
+#                       Their corners can read a constant above MINIMUM_VALID_PIXEL_VALUE and were integrated (found with PDB 1ZLF).
+REVISION="1.38 (16-Dec-2026)"
 
 #
 # usage: e.g. generate_XDS.INP "/file/system/frms/mydata_1_???.img"
@@ -429,6 +431,12 @@ elif [ "$DET" == "mccd" ]; then
   let SKIP=$SKIP+4
   QY=$(od -t dI -j $SKIP -N 4 tmp2 | head -1 | awk '{print $2}')
   QY=`echo "scale=10; $QY/1000000" |bc -l `
+
+  # rev. 1.38: MAR165 (162.5 mm) and MAR133 (133 mm) have a circular sensitive area, the larger MarCCDs (MX225 ...) a square one
+  if [ "$(echo "$NX * $QX < 170" | bc -l)" == 1 ]; then
+     TRUSTED_REGION="0 0.99 ! circular MarCCD (MAR165/MAR133): the corners are not sensitive"
+     echo "MarCCD detector of $(echo "scale=1; $NX * $QX / 1" | bc -l) mm (MAR165/MAR133): circular, TRUSTED_REGION=0 0.99"
+  fi
 
   let SKIP=1024+256+128+256+128+128+12
   X_RAY_WAVELENGTH=$(od -t dI -j $SKIP -N 4 tmp2 | head -1 | awk '{print $2}')
