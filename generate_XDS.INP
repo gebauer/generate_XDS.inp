@@ -161,7 +161,13 @@
 #                       Write det_z (NXmx detector translation) as a comment below DETECTOR_DISTANCE=; use it if no distance field exists.
 # Revision 1.38 . KD 16/12/2026 MarCCD detectors narrower than 170 mm (MAR165, MAR133) are circular: TRUSTED_REGION=0 0.99 (as for MAR345).
 #                       Their corners can read a constant above MINIMUM_VALID_PIXEL_VALUE and were integrated (found with PDB 1ZLF).
-REVISION="1.38 (16-Dec-2026)"
+# Revision 1.39 . KD 18/12/2026 ROTATION_AXIS=-1 0 0 for ADSC S/N 914 (Q315r, APS 19-ID; PDB 3G48 2008, 3U27 2010, 3UPS 2011) and
+#                       471 (Q270, CHESS F1; PDB 5FD7, 5FD9 2015), MarCCD S/N 3 (MarMosaic 225, APS 22-BM; PDB 6OTG 2017); NeXus header
+#                       with the wrong sign: EIGER2 X 4M S/N E-08-0151 (SPring-8 BL41XU; PDB 8K9N 2022) -> 1 0 0. Where the axis is a
+#                       guess (date-dependent rules, MarCCD header without serial number, TIMEPIX, unknown detector), the remark
+#                       "! ROTATION_AXIS uncertain: <reason>" goes below ROTATION_AXIS= in XDS.INP .
+REVISION="1.39 (18-Dec-2026)"
+AXIS_UNCERTAIN=""
 
 #
 # usage: e.g. generate_XDS.INP "/file/system/frms/mydata_1_???.img"
@@ -354,6 +360,7 @@ fi
 
 if [ "$DET" == "XXX" ]; then
   echo "Detector type unknown -- fill in XXX values manually!"
+  AXIS_UNCERTAIN="detector type unknown"
   DETECTOR="XXX MINIMUM_VALID_PIXEL_VALUE=XXX OVERLOAD=XXX"
 
 # find parameters of first frame
@@ -376,12 +383,19 @@ elif [ "$DET" == "mccd" ]; then
 42
 43
 106
+3
 "
+  # rev. 1.39: 3 = MarMosaic 225 at APS 22-BM (SER-CAT), PDB 6OTG (2017)
   # get detector serial number and check if it is included in the list
   DET_SN=`grep "Detector Serial Number =" tmp2 | sed "s/Detector Serial Number = //"`
   if echo "${DET_SN}${REVERSEPHI_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
     REVERSE_PHI="yes"
     echo inverted ROTATION_AXIS since Detector Serial Number is "${DET_SN}"
+  fi
+  # rev. 1.39: old MarCCD headers (e.g. 2000) have no serial number: the axis cannot be told (ESRF ID14-1 2000, PDB 1ZLF: -1 0 0;
+  # 50 other such data sets of 2007-2016 in beamline-example-data: 1 0 0)
+  if [ -z "$(echo ${DET_SN} | tr -d ' ')" ]; then
+    AXIS_UNCERTAIN="MarCCD header without detector serial number"
   fi
 
   # offsets are documented; values can be found in mccd_xdsparams.pl script
@@ -561,7 +575,10 @@ elif [ "$DET" == "adsc" ]; then
 928
 457
 448
+914
+471
 "
+      # revision 1.39: 914 (Q315r, APS 19-ID; PDB 3G48 2008, 3U27 2010, 3UPS 2011) and 471 (Q270, CHESS F1; PDB 5FD7, 5FD9 2015)
       if echo "${DET_SN}${REVERSEPHI_SNs}" | sort | uniq -d | grep [0-9] > /dev/null; then
         REVERSE_PHI="yes"
         echo inverted ROTATION_AXIS since detector serial number is ${DET_SN}
@@ -576,8 +593,10 @@ elif [ "$DET" == "adsc" ]; then
         if [ "$nx458" == "3072" ] && [ -n "$adsc_year" ] && [ "$adsc_year" -lt 2018 ]; then
           REVERSE_PHI="yes"
           echo "NOTE (rev. 1.35): ADSC S/N 458, 3072x3072 pixels, data of $adsc_year (APS 19-ID until 2017): inverted ROTATION_AXIS. If indexing fails, try the other sign."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         else
           echo "NOTE (rev. 1.35): ADSC S/N 458, ${nx458}x${nx458} pixels, data of ${adsc_year:-unknown year} (APS 19-BM; 3072x3072 before 2018: APS 19-ID, inverted): ROTATION_AXIS not inverted. If indexing fails, try the other sign."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         fi
         if [ "$(echo $BEAM_CENTER_X | tr -d ' ')" == "108.0" ] && [ "$(echo $BEAM_CENTER_Y | tr -d ' ')" == "108.5" ]; then
           ORGX=`echo "scale=1; $NX/2" | bc -l`
@@ -630,6 +649,7 @@ elif [ "$DET" == "experimental-ED" ]; then
   OSCILLATION_RANGE=`grep OSC_RANGE tmp2 | sed s/OSC_RANGE=//`
   STARTING_ANGLE=`grep OSC_START tmp2 | sed s/OSC_START=//`
   echo --- For TIMEPIX detector, please fix ROTATION_AXIS yourself!
+  AXIS_UNCERTAIN="TIMEPIX detector"
   DIRECTION_OF_DETECTOR_X_AXIS="1 0 0"
   REFINE_CORRECT="ORIENTATION CELL AXIS BEAM ! for ED, no POSITION when CELL is refined"
 
@@ -723,9 +743,11 @@ PILATUS 12M, S/N 120-0100
         egrep -q '^ *#? *(2020-|2021-0[1-5]|2021-06-[01]|2021-06-2[01])' tmp2 || isatP13=1
         if [ "$isatP13" == 1 ] ; then
           echo "NOTE (rev. 1.34): S/N E-32-0107: ROTATION_AXIS=1 0 0 (PETRA P13, data after 21 June 2021); 0 -1 0 for PETRA P14 data of 2020 to 21 June 2021. If indexing fails, try 0 -1 0."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         else
           ROTATION_AXIS="0 -1 0"
           echo "NOTE (rev. 1.34): S/N E-32-0107: ROTATION_AXIS=0 -1 0 (PETRA P14, data of 2020 to 21 June 2021); 1 0 0 for PETRA P13 data after that. If indexing fails, try 1 0 0."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         fi
       fi
 # ESRF ID23-2:
@@ -736,9 +758,11 @@ PILATUS 12M, S/N 120-0100
         if [ -n "$year" ] && [ "$year" -lt 2021 ] ; then
           ROTATION_AXIS="1 0 0"
           echo "NOTE (rev. 1.34): ROTATION_AXIS=1 0 0 at ESRF ID23-2 for data collected before 2021 (header year $year); 0 -1 0 from 2021 on. If indexing fails, try 0 -1 0."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         else
           ROTATION_AXIS="0 -1 0"
           echo "NOTE (rev. 1.34): ROTATION_AXIS=0 -1 0 at ESRF ID23-2 for data collected from 2021 on (header year ${year:-unknown}); 1 0 0 before (the change happened between 2016 and 2022). If indexing fails, try 1 0 0."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         fi
       fi
 
@@ -818,12 +842,14 @@ elif [ "$DET" == "eiger" ]; then
           echo "The rotation axis of SSRF BL10U2 (Eiger X 16M) is $ROTATION_AXIS"
         else
           ROTATION_AXIS="-1 0 0    ! Cannot determine rotation axis. SSRF BL17U1: -1 0 0; SSRF BL02U1: 0 -1 0"
+          AXIS_UNCERTAIN="SSRF Eiger: rotation axis not in the header"
         fi
       elif [ $collection_timestamp -ge 0 ] && [ $collection_timestamp -le 1614528000 ]; then
         # SSRF BL17U1
         ROTATION_AXIS="-1 0 0"
         echo "SSRF BL17U1 (Eiger X 16M) with inverted rotation axis"
         echo "NOTE (rev. 1.34): S/N E-32-0111: ROTATION_AXIS depends on the collection date ($collection_time): -1 0 0 at SSRF BL17U1 until Feb 2021, the header's /SSRF/RotationAxis (or 0 -1 0) at BL10U2 after that."
+        AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
       else
         # SSRF BL10U2
         is_ROTATION_AXIS_set=1
@@ -835,6 +861,7 @@ elif [ "$DET" == "eiger" ]; then
           ROTATION_AXIS="0 -1 0"
           echo "SSRF BL10U2 (Eiger X 16M) with vertical rotation axis"
           echo "NOTE (rev. 1.34): S/N E-32-0111: ROTATION_AXIS depends on the collection date ($collection_time): -1 0 0 at SSRF BL17U1 until Feb 2021, the header's /SSRF/RotationAxis (or 0 -1 0) at BL10U2 after that."
+          AXIS_UNCERTAIN="date-dependent rule (see the NOTE above)"
         fi
       fi
     fi
@@ -871,7 +898,8 @@ elif [ "$DET" == "eiger" ]; then
   # rev. 1.34: detectors whose NeXus header has the wrong sign of the rotation axis (found by indexing with all four axes)
   #  - CHESS ID7B2 Eiger2 16M S/N E-32-0123 (PDB 8SLU, 9EEZ, 9Q41; 2020-2025): header -1 0 0, data need 1 0 0
   #  - SPring-8 BL41XU Eiger X 16M S/N D022170 (PDB 8ZUS, 2024): header -1 0 0, data need 1 0 0
-    if [ "$DET_SN" == "E-32-0123" -o "$DET_SN" == "D022170" ]; then
+  #  - SPring-8 BL41XU EIGER2 X 4M S/N E-08-0151 (PDB 8K9N, 2022): header -1 0 0, data need 1 0 0 (rev. 1.39)
+    if [ "$DET_SN" == "E-32-0123" -o "$DET_SN" == "D022170" -o "$DET_SN" == "E-08-0151" ]; then
       echo "NOTE (rev. 1.34): the NeXus header of detector S/N $DET_SN gives ROTATION_AXIS=$ROTATION_AXIS, which is wrong for this beamline - ROTATION_AXIS=1 0 0 used instead"
       ROTATION_AXIS="1 0 0"
     fi
@@ -983,6 +1011,7 @@ elif [ "$DET" == "dtrek" ]; then
     DETECTOR="XXX MINIMUM_VALID_PIXEL_VALUE=XXX"
     dtrek_det="unknown"
     echo "WARNING: Unsupported dTREK detector, check parameters"
+    AXIS_UNCERTAIN="unsupported d*TREK detector"
   fi
   DET_SN=`awk '/_DETECTOR_IDENTIFICATION=/{print;exit}' tmp2 | sed 's/.*DETECTOR_IDENTIFICATION=//'`
   echo "Data from a $dtrek_det detector with dTREK format, ID=$DET_SN"
@@ -1440,6 +1469,7 @@ $SILICON
 NX= $NX NY= $NY  QX= $QX  QY= $QY ! to make CORRECT happy if frames are unavailable
 $LIB
 ROTATION_AXIS=$ROTATION_AXIS
+${AXIS_UNCERTAIN:+! ROTATION_AXIS uncertain: $AXIS_UNCERTAIN - if indexing fails, try the other sign and the axis turned by 90 degrees}
 DIRECTION_OF_DETECTOR_X-AXIS=$DIRECTION_OF_DETECTOR_X_AXIS
 DIRECTION_OF_DETECTOR_Y-AXIS=$DIRECTION_OF_DETECTOR_Y_AXIS
 INCIDENT_BEAM_DIRECTION=0 0 1   ! only read by IDXREF
