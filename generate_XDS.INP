@@ -166,7 +166,17 @@
 #                       with the wrong sign: EIGER2 X 4M S/N E-08-0151 (SPring-8 BL41XU; PDB 8K9N 2022) -> 1 0 0. Where the axis is a
 #                       guess (date-dependent rules, MarCCD header without serial number, TIMEPIX, unknown detector), the remark
 #                       "! ROTATION_AXIS uncertain: <reason>" goes below ROTATION_AXIS= in XDS.INP .
-REVISION="1.39 (18-Dec-2026)"
+# Revision 1.40 . KD 23/12/2026 the constant that the detector software added to every pixel is written as a comment line "! OFFSET= ...", from the header:
+#                       MarCCD/Rayonix mean bias (usually 10), ADSC IMAGE_PEDESTAL (usually 40); if the header has no value, the usual one. With XDS's
+#                       default of 0 the gain is too low, and shadows (beamstop holder) look too bright to be recognized. Not active, because with
+#                       a background of only a few counts above the constant, signal at high resolution gets lost.
+#                       26/12/2026 (same revision number): fixes for macOS and systems without gawk: RAXIS (python3 instead of python), SENSOR_THICKNESS
+#                       of Pilatus with d*TREK header, keywords of the site file. Bruker sfrm: QX, QY for NX=512. adsc-CMOS1:
+#                       DIRECTION_OF_DETECTOR_X-AXIS=-1 0 0 is now written (the variable was misspelt), so DETECTOR_DISTANCE is negative again (see 1.23).
+#                       Add NOIR-1 MBC detector (ALS 4.2.2, d*TREK header); hand checked with the anomalous signal of PDB 3FS2.
+REVISION="1.40 (23-Dec-2026)"
+OFFSET_LINE=""
+OFFSET_NOTE="uncomment if the background is at least 30 counts higher (else high-resolution signal may get lost)"
 AXIS_UNCERTAIN=""
 
 #
@@ -393,7 +403,7 @@ elif [ "$DET" == "mccd" ]; then
     echo inverted ROTATION_AXIS since Detector Serial Number is "${DET_SN}"
   fi
   # rev. 1.39: old MarCCD headers (e.g. 2000) have no serial number: the axis cannot be told (ESRF ID14-1 2000, PDB 1ZLF: -1 0 0;
-  # 50 other such data sets of 2007-2016 in beamline-example-data: 1 0 0)
+  # 50 other such data sets of 2007-2016 in beamline-example-data, https://github.com/HDRMX/beamline-example-data-links : 1 0 0)
   if [ -z "$(echo ${DET_SN} | tr -d ' ')" ]; then
     AXIS_UNCERTAIN="MarCCD header without detector serial number"
   fi
@@ -455,6 +465,15 @@ elif [ "$DET" == "mccd" ]; then
   let SKIP=1024+256+128+256+128+128+12
   X_RAY_WAVELENGTH=$(od -t dI -j $SKIP -N 4 tmp2 | head -1 | awk '{print $2}')
   X_RAY_WAVELENGTH=`echo "scale=5; $X_RAY_WAVELENGTH/100000" | bc -l`
+
+  # rev. 1.40: mean bias (stored x 1000) that the detector software added to every pixel
+  let SKIP=1024+780
+  OFFSET=$(od -t dI -j $SKIP -N 4 tmp2 | head -1 | awk '{if ($2 > 0 && $2 < 1000000) printf "%g", $2/1000}')
+  if [ -n "$OFFSET" ]; then
+     OFFSET_LINE="! OFFSET= $OFFSET ! mean bias of the MarCCD header; $OFFSET_NOTE"
+  else
+     OFFSET_LINE="! OFFSET= 10 ! usual for MarCCD, but the header has no bias value: use it if MINIMUM BACKGROUND VALUE in INIT.LP is about 10"
+  fi
 
 # at most BLs, ORGX and ORGY are in pixels, but sometimes in mm ... guess:
   NXBYFOUR=`echo "scale=0; $NX/4" | bc -l `
@@ -609,6 +628,14 @@ elif [ "$DET" == "adsc" ]; then
       DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed s/DISTANCE=//`
       OSCILLATION_RANGE=`grep OSC_RANGE tmp2 | sed s/OSC_RANGE=//`
 
+      # rev. 1.40: constant that the detector software added to every pixel
+      OFFSET=$(grep -a -m1 '^IMAGE_PEDESTAL=' tmp2 | tr -d '\r' | sed 's/IMAGE_PEDESTAL=//' | awk '{if ($1 > 0) printf "%g", $1}')
+      if [ -n "$OFFSET" ]; then
+         OFFSET_LINE="! OFFSET= $OFFSET ! IMAGE_PEDESTAL of the header; $OFFSET_NOTE"
+      else
+         OFFSET_LINE="! OFFSET= 40 ! usual for ADSC, but the header has no IMAGE_PEDESTAL: use it if MINIMUM BACKGROUND VALUE in INIT.LP is about 40"
+      fi
+
 elif [ "$DET" == "adsc-CMOS1" ]; then
   DETECTOR="ADSC MINIMUM_VALID_PIXEL_VALUE= 1 OVERLOAD= 65000"
   echo Data from CMOS1 MBC detector.
@@ -621,10 +648,11 @@ elif [ "$DET" == "adsc-CMOS1" ]; then
   ORGX=`grep '^BEAM_CENTER_X=' tmp2 | head -1 | sed s/BEAM_CENTER_X=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_X)
   ORGY=`grep '^BEAM_CENTER_Y=' tmp2 | head -1 | sed s/BEAM_CENTER_Y=//`   # rev. 1.34 (not DENZO_BEAM_CENTER_Y)
   REVERSE_PHI="yes"
-# DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed s/DISTANCE=/-/` found to be wrong with SBGrid-383 28.2.26 ->rev 1.23
-  DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed s/DISTANCE=//`
+# the X-axis -1 0 0 makes the detector normal point to the crystal, so the distance must be negative. Rev 1.23 had removed the
+# sign (wrong with SBGrid-383), because the X-axis was not written to XDS.INP: its variable was misspelt
+  DETECTOR_DISTANCE=`grep ^DISTANCE tmp2 | sed 's/DISTANCE= */-/'`
   OSCILLATION_RANGE=`grep OMEGA_DELTA tmp2 | sed s/OMEGA_DELTA=//`
-  DETECTOR_X_AXIS="-1 0 0"
+  DIRECTION_OF_DETECTOR_X_AXIS="-1 0 0"
 
 elif [ "$DET" == "experimental-ED" ]; then
   DETECTOR="ADSC MINIMUM_VALID_PIXEL_VALUE= 1 OVERLOAD= 65000  ! OVERLOAD is really unknown "
@@ -977,15 +1005,15 @@ elif [ "$DET" == "raxis" ]; then
   DETECTOR="RAXIS MINIMUM_VALID_PIXEL_VALUE=0  OVERLOAD=2000000"
   #let SKIP=768
   #NX=$(od -t x -j $SKIP -N 4 $FIRSTFRAME |awk 'NR==1{print toupper($2)}'|perl -nle '@array= $_ =~/.{2}/g; print "ibase=16;obase=A;".join("",reverse @array)'|bc)
-  NX=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(768);print("%.4d"%struct.unpack(">i",f.read(4)))')
-  NY=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(772);print("%.4d"%struct.unpack(">i",f.read(4)))')
-  DETECTOR_DISTANCE=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(344);print("-%.4f"%struct.unpack(">f",f.read(4)))')
-  ORGX=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(540);print("%.4f"%struct.unpack(">f",f.read(4)))')
-  ORGY=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(544);print("%.4f"%struct.unpack(">f",f.read(4)))')
-  OSCILLATION_RANGE=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(524);phis,phie=struct.unpack(">ff",f.read(8));print("%.4f"%(phie-phis))')
-  QX=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(776);print("%.6f"%struct.unpack(">f",f.read(4)))')
-  QY=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(780);print("%.6f"%struct.unpack(">f",f.read(4)))')
-  X_RAY_WAVELENGTH=$(python -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(292);print("%.6f"%struct.unpack(">f",f.read(4)))')
+  NX=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(768);print("%.4d"%struct.unpack(">i",f.read(4)))')
+  NY=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(772);print("%.4d"%struct.unpack(">i",f.read(4)))')
+  DETECTOR_DISTANCE=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(344);print("-%.4f"%struct.unpack(">f",f.read(4)))')
+  ORGX=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(540);print("%.4f"%struct.unpack(">f",f.read(4)))')
+  ORGY=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(544);print("%.4f"%struct.unpack(">f",f.read(4)))')
+  OSCILLATION_RANGE=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(524);phis,phie=struct.unpack(">ff",f.read(8));print("%.4f"%(phie-phis))')
+  QX=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(776);print("%.6f"%struct.unpack(">f",f.read(4)))')
+  QY=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(780);print("%.6f"%struct.unpack(">f",f.read(4)))')
+  X_RAY_WAVELENGTH=$(python3 -c 'import struct; f=open("'$FIRSTFRAME'","rb");f.seek(292);print("%.6f"%struct.unpack(">f",f.read(4)))')
   DIRECTION_OF_DETECTOR_Y_AXIS="0 -1 0"
   POLARIZATION_PLANE_NORMAL="1 0 0"
   ROTATION_AXIS="0 1 0"
@@ -1001,12 +1029,15 @@ elif [ "$DET" == "dtrek" ]; then
     dtrek_det="pilatus"
     SEPMIN=3
     CLUSTER_RADIUS=1.5
-    SENSOR_THICKNESS=$(awk 'match($0,/SENSOR_THICKNESS= *(\S*)/,a){printf"%.3f",1000*a[1];exit}ENDFILE{print "0.45"}' tmp2)
+    SENSOR_THICKNESS=$(awk '/SENSOR_THICKNESS=/{sub(/.*SENSOR_THICKNESS= */,""); printf "%.3f",1000*$1; found=1; exit} END{if (!found) print "0.45"}' tmp2)
   elif [ "$dname" == "RX_" ]; then
     DETECTOR="RAXIS MINIMUM_VALID_PIXEL_VALUE=0"
     dtrek_det="raxis"
     POLARIZATION_PLANE_NORMAL="1 0 0"
     ROTATION_AXIS="0 1 0"
+  elif [ "$dname" == "NOIR1_" ]; then
+    DETECTOR="SATURN MINIMUM_VALID_PIXEL_VALUE=1"
+    dtrek_det="noir1"
   else
     DETECTOR="XXX MINIMUM_VALID_PIXEL_VALUE=XXX"
     dtrek_det="unknown"
@@ -1018,6 +1049,8 @@ elif [ "$DET" == "dtrek" ]; then
   # Find rotation axis and flipping
   # I'm not sure this method is really valid - but at least mosflm seems to read this to determine rotation axis.
   tmpmat=(`grep ${dname}SPATIAL_DISTORTION_VECTORS= tmp2 | tail -1 | sed -e "s/.*=//"`)
+  # the NOIR-1 header has no SPATIAL_DISTORTION_VECTORS; these give ROTATION_AXIS=-1 0 0, DIRECTION_OF_DETECTOR_X-AXIS=-1 0 0, negative distance
+  [ "$dtrek_det" == "noir1" ] && tmpmat=(1 0 0 1)
   flip=`echo "(${tmpmat[0]}*${tmpmat[3]}-(${tmpmat[1]}*${tmpmat[2]}))/1"|bc`
   if [ "$flip" -ne 1 -a "$flip" -ne -1 ]; then
     echo ""
@@ -1057,6 +1090,11 @@ elif [ "$DET" == "dtrek" ]; then
   SPATIAL_DISTORTION_INFO=(`grep ${dname}SPATIAL_DISTORTION_INFO tmp2 | tail -1 | sed s/.*_SPATIAL_DISTORTION_INFO=//`)
   ORGX=${SPATIAL_DISTORTION_INFO[0]}
   ORGY=${SPATIAL_DISTORTION_INFO[1]}
+  if [ "$dtrek_det" == "noir1" ]; then    # SPATIAL_DISTORTION_INFO has only placeholders (0.0001) for the beam position
+    SPATIAL_BEAM_POSITION=(`grep ${dname}SPATIAL_BEAM_POSITION= tmp2 | tail -1 | sed s/.*_SPATIAL_BEAM_POSITION=//`)
+    ORGX=${SPATIAL_BEAM_POSITION[0]}
+    ORGY=${SPATIAL_BEAM_POSITION[1]}
+  fi
 
   # find DETECTOR_DISTANCE
   GONIO_NAMES=(`grep ${dname}GONIO_NAMES= tmp2 | tail -1 | sed s/.*_GONIO_NAMES=//`)
@@ -1065,7 +1103,7 @@ elif [ "$DET" == "dtrek" ]; then
   for i in `seq 1 ${#GONIO_NAMES[*]}`
   do
    idx=$((i-1))
-   if [ "${GONIO_NAMES[$idx]}" == "Distance" ]; then
+   if [ "${GONIO_NAMES[$idx]}" == "Distance" -o "${GONIO_NAMES[$idx]}" == "TransZ/Dist" ]; then    # TransZ/Dist: NOIR-1
      if [ $flip -gt 0 ]; then
        DETECTOR_DISTANCE="-${GONIO_VALUES[$idx]}"
        echo "Detector not flipped; using negative distance"
@@ -1233,9 +1271,9 @@ elif [ "$DET" == "Bruker-sfrm" ]; then
 
   # pixelsize from detector width NX and pixel per cm
   pixelpercm=$(awk -F'DETTYPE:' '{print $2}' tmp2 | awk '{print $2}')
-  if [ NX == 512 ]; then
+  if [ "$NX" == 512 ]; then
     QX=$(echo "scale=6; 10.0 / $pixelpercm" | bc -l)
-    QY=QX=$(echo "scale=6; 10.0 / $pixelpercm" | bc -l)
+    QY=$(echo "scale=6; 10.0 / $pixelpercm" | bc -l)
   else
     QX=$(echo "scale=6; 5.0 / $pixelpercm" | bc -l)
     QY=$(echo "scale=6; 5.0 / $pixelpercm" | bc -l)
@@ -1461,6 +1499,7 @@ REFINE(INTEGRATE)= POSITION BEAM ORIENTATION ! AXIS CELL . If 1.5A or higher it 
 REFINE(CORRECT)= $REFINE_CORRECT
 ! parameters specifically for this detector and beamline:
 DETECTOR= $DETECTOR
+$OFFSET_LINE
 SENSOR_THICKNESS= $SENSOR_THICKNESS
 $SILICON 
 ! attention CCD detectors: for very high resolution (better than 1A) make sure to specify SILICON
@@ -1718,9 +1757,9 @@ if [ -f $site_file ]; then
   # For segmented detectors, also allow origin and distance to be replaced
   # Also likely adjustments are UNTRUSTED regions and maybe SILICON, but those don't replace existing parameters
   # Each of these parameters that the site file sets is commented out ("!!!") in XDS.INP, one keyword at a time.
-  REDEF_TOKENS="POLARIZATION\|ROTATION_AXIS\|TRUSTED_REGION"
-  [ "$SEGMENTED" != "" ] && REDEF_TOKENS=$REDEF_TOKENS"\|ORGX\|ORGY\|DETECTOR_DISTANCE"
-  keywords=$(grep "$REDEF_TOKENS" $site_file | grep -v SEGMENT | awk 'match($0,/^ *[A-Za-z0-9_]+ *=/){k=substr($0,RSTART,RLENGTH); gsub(/[ =]/,"",k); print k}' | sort -u)
+  REDEF_TOKENS="POLARIZATION|ROTATION_AXIS|TRUSTED_REGION"
+  [ "$SEGMENTED" != "" ] && REDEF_TOKENS=$REDEF_TOKENS"|ORGX|ORGY|DETECTOR_DISTANCE"
+  keywords=$(grep -E "$REDEF_TOKENS" $site_file | grep -v SEGMENT | awk 'match($0,/^ *[A-Za-z0-9_]+ *=/){k=substr($0,RSTART,RLENGTH); gsub(/[ =]/,"",k); print k}' | sort -u)
   overridden=""
   for keyword in $keywords; do
     if grep -q "^ *$keyword *=" XDS.INP; then
